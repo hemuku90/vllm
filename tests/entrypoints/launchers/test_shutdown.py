@@ -171,13 +171,10 @@ async def _wait_for_running_request(
     raise AssertionError(f"No request reached the running state within {timeout}s")
 
 
-@pytest.mark.asyncio
-async def test_shutdown_on_engine_failure(tmp_path: Path):
-    """Verify that API returns connection error when server process is killed.
-
-    Starts a vLLM server, kills it to simulate a crash, then verifies that
-    subsequent API calls fail appropriately.
-    """
+async def _start_api_server(
+    tmp_path: Path,
+) -> tuple[subprocess.Popen, openai.AsyncOpenAI, Path]:
+    """Start a single API server process and wait until it serves requests."""
     port = get_open_port()
 
     # Redirect server output to a file rather than a pipe: nothing drains the
@@ -240,6 +237,17 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
             f"Server failed to start in {_SERVER_STARTUP_TIMEOUT} seconds\n"
             f"{server_log.read_text(errors='replace')}"
         )
+    return proc, client, server_log
+
+
+@pytest.mark.asyncio
+async def test_shutdown_on_engine_failure(tmp_path: Path):
+    """Verify that API returns connection error when server process is killed.
+
+    Starts a vLLM server, kills it to simulate a crash, then verifies that
+    subsequent API calls fail appropriately.
+    """
+    proc, client, _ = await _start_api_server(tmp_path)
 
     # Kill server to simulate crash
     proc.terminate()
@@ -253,6 +261,29 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
 
     return_code = proc.wait(timeout=_PROCESS_EXIT_TIMEOUT)
     assert return_code is not None
+
+
+@pytest.mark.asyncio
+async def test_engine_death_exits_with_error(tmp_path: Path):
+    """When the engine core dies, the API server shuts down and exits non-zero,
+    so supervisors that restart on failure (systemd `Restart=on-failure`,
+    Docker `--restart on-failure`) restart it."""
+    proc, _, server_log = await _start_api_server(tmp_path)
+    engine_cores = [
+        child
+        for child in psutil.Process(proc.pid).children(recursive=True)
+        if "EngineCore" in " ".join(child.cmdline())
+    ]
+    assert len(engine_cores) == 1, engine_cores
+    child_pids = _get_child_pids(proc.pid)
+
+    # Stands in for a CUDA fault or an OOM kill of the engine.
+    engine_cores[0].kill()
+
+    # The watchdog notices within 5 s; leave room for shutdown.
+    _wait_for_server_exit(proc, timeout=_PROCESS_EXIT_TIMEOUT + 10)
+    assert proc.returncode == 1, server_log.read_text(errors="replace")
+    await _assert_children_cleaned_up(child_pids)
 
 
 @pytest.mark.asyncio
